@@ -77,7 +77,7 @@ jobs:
   integration:
     needs: publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
@@ -85,6 +85,10 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - name: Install Terraform, k3d and kubectl
         shell: bash
         run: |
@@ -129,6 +133,29 @@ jobs:
           kubectl apply -k k8s
           kubectl -n weatherops rollout status deployment/weatherops --timeout=240s
           bash scripts/smoke.sh | tee "$RUNNER_TEMP/weatherops-smoke.txt"
+      - name: Check HTTP responses with passive ZAP
+        shell: bash
+        run: |
+          install -d -m 0777 "$RUNNER_TEMP/zap"
+          timeout --kill-after=15s 6m docker run --rm --network host \
+            -v "$PWD/security/zap-passive.yml:/zap/zap-passive.yml:ro" \
+            -v "$RUNNER_TEMP/zap:/zap/wrk" \
+            ghcr.io/zaproxy/zaproxy:2.17.1 zap.sh -cmd -autorun /zap/zap-passive.yml
+          report="$RUNNER_TEMP/zap/weatherops-zap.json"
+          jq -e '(.site | length > 0) and all(.site[].alerts[]?; (.riskcode | tonumber) < 3)' "$report"
+          jq '[.site[].alerts[]? | {alert, riskdesc}]' "$report"
+      - name: Deploy monitoring
+        shell: bash
+        run: |
+          kubectl apply -k monitoring
+          kubectl -n weatherops rollout status deployment/prometheus --timeout=240s
+          kubectl -n weatherops rollout status deployment/grafana --timeout=240s
+      - name: Verify HPA scales up and down
+        shell: bash
+        run: bash scripts/test-hpa.sh | tee "$RUNNER_TEMP/weatherops-hpa.txt"
+      - name: Verify Prometheus and capture the Grafana dashboard
+        shell: bash
+        run: bash scripts/verify-monitoring.sh "$RUNNER_TEMP"
       - name: Collect Kubernetes diagnostics
         if: always()
         shell: bash
@@ -166,5 +193,9 @@ jobs:
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: integration-evidence
-          path: ${{ runner.temp }}/weatherops-*.txt
+          path: |
+            ${{ runner.temp }}/weatherops-*.txt
+            ${{ runner.temp }}/weatherops-prometheus-*.json
+            ${{ runner.temp }}/weatherops-grafana.png
+            ${{ runner.temp }}/zap/weatherops-zap.json
           retention-days: 14

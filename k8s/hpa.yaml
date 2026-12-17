@@ -9,6 +9,9 @@ spec:
     name: weatherops
   minReplicas: 1
   maxReplicas: 3
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 60
   metrics:
     - type: Resource
       resource:

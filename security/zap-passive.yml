@@ -1,0 +1,36 @@
+env:
+  contexts:
+    - name: weatherops
+      urls: ["http://127.0.0.1:18080"]
+      includePaths: ["http://127\\.0\\.0\\.1:18080/.*"]
+  parameters:
+    failOnError: true
+    failOnWarning: false
+jobs:
+  - type: passiveScan-config
+    parameters:
+      scanOnlyInScope: true
+  - type: requestor
+    requests:
+      - url: http://127.0.0.1:18080/health
+        method: GET
+        responseCode: 200
+      - url: http://127.0.0.1:18080/ready
+        method: GET
+        responseCode: 200
+      - url: http://127.0.0.1:18080/weather?city=Cordoba
+        method: GET
+        responseCode: 200
+      - url: http://127.0.0.1:18080/weather
+        method: GET
+        responseCode: 400
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 2
+  - type: report
+    alwaysRun: true
+    parameters:
+      template: traditional-json
+      reportDir: /zap/wrk
+      reportFile: weatherops-zap
+      reportTitle: WeatherOps passive HTTP security scan

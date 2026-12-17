@@ -1,0 +1,50 @@
+{
+  "uid": "weatherops",
+  "title": "WeatherOps",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": { "from": "now-10m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Solicitudes por segundo",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "weatherops-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (route) (rate(http_requests_total{job=\"weatherops\"}[1m]))", "legendFormat": "{{route}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Latencia p95 de /weather",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "weatherops-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{job=\"weatherops\",route=\"/weather\"}[1m])))", "legendFormat": "p95" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Respuestas 5xx por segundo",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "weatherops-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(http_requests_total{job=\"weatherops\",status=~\"5..\"}[1m])) or (0 * sum(up{job=\"weatherops\"}))", "legendFormat": "5xx" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Pods accesibles para Prometheus",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "weatherops-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(up{job=\"weatherops\"})", "legendFormat": "Pods UP" }
+      ]
+    }
+  ]
+}
