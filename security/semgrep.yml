@@ -1,0 +1,8 @@
+rules:
+  - id: weatherops.dynamic-code-execution
+    languages: [javascript, typescript]
+    message: Avoid executing strings as JavaScript.
+    severity: ERROR
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)

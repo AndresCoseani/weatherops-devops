@@ -1,4 +1,4 @@
-name: CI
+name: CI/CD
 
 on:
   pull_request:
@@ -24,5 +24,147 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - name: Run SAST with Semgrep
+        run: |
+          pipx run --spec semgrep==1.189.0 semgrep scan \
+            --config security/semgrep.yml --metrics off --error \
+            --json-output "$RUNNER_TEMP/semgrep.json" src
+      - name: Upload SAST report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: semgrep-report
+          path: ${{ runner.temp }}/semgrep.json
+          retention-days: 14
       - name: Build Docker image
+        if: github.event_name == 'pull_request'
         run: docker build --tag weatherops:ci .
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Publish SHA-tagged image to GHCR
+        id: publish
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --push \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image:sha-$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/image.json" .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/image.json")
+          printf 'image=%s@%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published image: %s@%s\n' "$image" "$digest"
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
+
+  integration:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install Terraform, k3d and kubectl
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/weatherops-bin"
+          cd "$RUNNER_TEMP/weatherops-bin"
+          curl -fsSLO https://releases.hashicorp.com/terraform/1.17.1/terraform_1.17.1_linux_amd64.zip
+          echo '4638628058e71a55212b1c563712eac03b902128f40740f3dc8174df12135061  terraform_1.17.1_linux_amd64.zip' | sha256sum -c
+          unzip -q terraform_1.17.1_linux_amd64.zip terraform
+          curl -fsSL https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64 -o k3d
+          echo '06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  k3d' | sha256sum -c
+          curl -fsSL https://dl.k8s.io/release/v1.35.5/bin/linux/amd64/kubectl -o kubectl
+          echo '90f75ea6ecc9ea5633262e1c0b83a40560003b30fc94a04cb099404fcef0c224  kubectl' | sha256sum -c
+          chmod +x k3d kubectl
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "KUBECONFIG=$RUNNER_TEMP/weatherops-kubeconfig.yaml" >> "$GITHUB_ENV"
+      - name: Pull the published image by digest
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker pull "$IMAGE"
+          docker tag "$IMAGE" weatherops:local
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/weatherops-image.txt"
+      - name: Provision the disposable cluster
+        shell: bash
+        run: |
+          terraform fmt -check -recursive infra
+          terraform -chdir=infra/local init -input=false -lockfile=readonly
+          terraform -chdir=infra/local validate
+          terraform -chdir=infra/local plan -input=false -out=weatherops.tfplan
+          terraform -chdir=infra/local apply -input=false weatherops.tfplan
+          umask 077
+          k3d kubeconfig get weatherops-lab > "$KUBECONFIG"
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
+      - name: Deploy and verify Ingress
+        shell: bash
+        run: |
+          k3d image import weatherops:local --cluster weatherops-lab
+          kubectl apply -k k8s
+          kubectl -n weatherops rollout status deployment/weatherops --timeout=240s
+          bash scripts/smoke.sh | tee "$RUNNER_TEMP/weatherops-smoke.txt"
+      - name: Collect Kubernetes diagnostics
+        if: always()
+        shell: bash
+        run: |
+          if [[ -s "$KUBECONFIG" ]]; then
+            {
+              kubectl get nodes --request-timeout=10s
+              kubectl -n weatherops get pods,service,ingress,hpa --request-timeout=10s
+            } > "$RUNNER_TEMP/weatherops-resources.txt" 2>&1 || true
+          fi
+      - name: Destroy and verify the lab cleanup
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f infra/local/terraform.tfstate ]]; then
+            if ! terraform -chdir=infra/local destroy -auto-approve -input=false; then
+              k3d cluster delete weatherops-lab
+              terraform -chdir=infra/local destroy -auto-approve -input=false
+            fi
+            docker network ls --format '{{.Name}}' > "$RUNNER_TEMP/networks.txt"
+            if grep -Fxq weatherops-lab "$RUNNER_TEMP/networks.txt"; then
+              echo 'WeatherOps lab network still exists.' >&2
+              exit 1
+            fi
+            containers=$(docker ps -aq --filter name=k3d-weatherops-lab-)
+            volumes=$(docker volume ls -q --filter name=k3d-weatherops-lab-images)
+            if [[ -n "$containers" || -n "$volumes" ]]; then
+              echo 'WeatherOps lab containers or image volume still exist.' >&2
+              exit 1
+            fi
+            echo 'WeatherOps lab network, containers and image volume removed.' | tee "$RUNNER_TEMP/weatherops-cleanup.txt"
+          fi
+      - name: Upload integration evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: integration-evidence
+          path: ${{ runner.temp }}/weatherops-*.txt
+          retention-days: 14
