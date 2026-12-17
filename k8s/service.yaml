@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: weatherops
+  labels:
+    app: weatherops
+spec:
+  selector:
+    app: weatherops
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
